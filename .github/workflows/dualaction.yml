@@ -1,0 +1,184 @@
+name: Dual Action
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -y && sudo apt-get install g++ python3 -y
+          wget https://github.com/Kitware/CMake/releases/download/v4.0.2/cmake-4.0.2-linux-x86_64.sh
+          sudo sh cmake-4.0.2-linux-x86_64.sh --skip-license --prefix=/usr/local
+          wget https://raw.githubusercontent.com/Leseratte10/d2xl-cios/master/stripios/main.cpp
+          g++ main.cpp -o stripios
+          sudo mv stripios ${DEVKITPRO}/tools/bin
+
+      - name: Add Logitech Dual Action driver
+        shell: bash
+        run: |
+          cat > /tmp/add_dual_action.py <<'PY'
+          from pathlib import Path
+
+          base = Path("embedded-game-controller/embedded-game-controller")
+
+          DRIVER = r'''#include "driver_api.h"
+          #include "utils.h"
+
+          /* Logitech Dual Action (046d:c216), DirectInput report */
+          struct lda_input_report {
+              u8 left_x;
+              u8 left_y;
+              u8 right_x;
+              u8 right_y;
+              u8 buttons1; /* low nibble: d-pad, high nibble: buttons 1-4 */
+              u8 buttons2; /* buttons 5-12 */
+              u8 mode[2];
+          } ATTRIBUTE_PACKED;
+
+          /* Bit order of the 16-bit mask built by lda_get_buttons() */
+          static const egc_gamepad_button_e s_button_map[16] = {
+              EGC_GAMEPAD_BUTTON_DPAD_UP,
+              EGC_GAMEPAD_BUTTON_DPAD_DOWN,
+              EGC_GAMEPAD_BUTTON_DPAD_LEFT,
+              EGC_GAMEPAD_BUTTON_DPAD_RIGHT,
+              EGC_GAMEPAD_BUTTON_WEST,           /* 1 */
+              EGC_GAMEPAD_BUTTON_SOUTH,          /* 2 */
+              EGC_GAMEPAD_BUTTON_EAST,           /* 3 */
+              EGC_GAMEPAD_BUTTON_NORTH,          /* 4 */
+              EGC_GAMEPAD_BUTTON_LEFT_SHOULDER,  /* 5 */
+              EGC_GAMEPAD_BUTTON_RIGHT_SHOULDER, /* 6 */
+              EGC_GAMEPAD_BUTTON_LEFT_PADDLE1,   /* 7 */
+              EGC_GAMEPAD_BUTTON_RIGHT_PADDLE1,  /* 8 */
+              EGC_GAMEPAD_BUTTON_BACK,           /* 9 */
+              EGC_GAMEPAD_BUTTON_START,          /* 10 */
+              EGC_GAMEPAD_BUTTON_LEFT_STICK,     /* 11 */
+              EGC_GAMEPAD_BUTTON_RIGHT_STICK,    /* 12 */
+          };
+
+          static const egc_device_description_t s_device_description = {
+              .vendor_id = 0x046d,
+              .product_id = 0xc216,
+              .available_buttons =
+                  BIT(EGC_GAMEPAD_BUTTON_DPAD_UP) | BIT(EGC_GAMEPAD_BUTTON_DPAD_DOWN) |
+                  BIT(EGC_GAMEPAD_BUTTON_DPAD_LEFT) | BIT(EGC_GAMEPAD_BUTTON_DPAD_RIGHT) |
+                  BIT(EGC_GAMEPAD_BUTTON_NORTH) | BIT(EGC_GAMEPAD_BUTTON_EAST) |
+                  BIT(EGC_GAMEPAD_BUTTON_SOUTH) | BIT(EGC_GAMEPAD_BUTTON_WEST) |
+                  BIT(EGC_GAMEPAD_BUTTON_LEFT_SHOULDER) | BIT(EGC_GAMEPAD_BUTTON_RIGHT_SHOULDER) |
+                  BIT(EGC_GAMEPAD_BUTTON_LEFT_PADDLE1) | BIT(EGC_GAMEPAD_BUTTON_RIGHT_PADDLE1) |
+                  BIT(EGC_GAMEPAD_BUTTON_BACK) | BIT(EGC_GAMEPAD_BUTTON_START) |
+                  BIT(EGC_GAMEPAD_BUTTON_LEFT_STICK) | BIT(EGC_GAMEPAD_BUTTON_RIGHT_STICK),
+              .available_axes =
+                  BIT(EGC_GAMEPAD_AXIS_LEFTX) | BIT(EGC_GAMEPAD_AXIS_LEFTY) |
+                  BIT(EGC_GAMEPAD_AXIS_RIGHTX) | BIT(EGC_GAMEPAD_AXIS_RIGHTY),
+              .type = EGC_DEVICE_TYPE_GAMEPAD,
+              .num_touch_points = 0,
+              .num_leds = 0,
+              .num_accelerometers = 0,
+              .has_rumble = false,
+          };
+
+          static int lda_request_data(egc_input_device_t *device);
+
+          static u32 lda_get_buttons(const struct lda_input_report *report)
+          {
+              /* hat: 0 = up, clockwise, 8 = released. bits: up, down, left, right */
+              static const u8 hat[8] = { 0x1, 0x9, 0x8, 0xa, 0x2, 0x6, 0x4, 0x5 };
+              u8 dpad = report->buttons1 & 0xf;
+
+              return (dpad < 8 ? hat[dpad] : 0) | (report->buttons1 & 0xf0) | (report->buttons2 << 8);
+          }
+
+          static void lda_transfer_cb(egc_usb_transfer_t *transfer)
+          {
+              egc_input_device_t *device = transfer->device;
+              const struct lda_input_report *report = (void *)transfer->data;
+
+              if (transfer->status == EGC_USB_TRANSFER_STATUS_COMPLETED) {
+                  struct egc_input_state_t state = { 0 };
+
+                  state.gamepad.buttons =
+                      egc_device_driver_map_buttons(lda_get_buttons(report), 16, s_button_map);
+                  state.gamepad.axes[EGC_GAMEPAD_AXIS_LEFTX] = egc_u8_to_s16(report->left_x);
+                  state.gamepad.axes[EGC_GAMEPAD_AXIS_LEFTY] = egc_u8_to_s16(255 - report->left_y);
+                  state.gamepad.axes[EGC_GAMEPAD_AXIS_RIGHTX] = egc_u8_to_s16(report->right_x);
+                  state.gamepad.axes[EGC_GAMEPAD_AXIS_RIGHTY] = egc_u8_to_s16(255 - report->right_y);
+                  /* No touchpad */
+                  state.gamepad.touch_points[0].x = -1;
+                  state.gamepad.touch_points[1].x = -1;
+
+                  egc_device_driver_report_input(device, &state);
+              }
+
+              lda_request_data(device);
+          }
+
+          static int lda_request_data(egc_input_device_t *device)
+          {
+              const egc_usb_transfer_t *transfer = egc_device_driver_issue_intr_transfer_async(
+                  device, EGC_USB_ENDPOINT_IN | 1, NULL, 0, lda_transfer_cb);
+              return transfer != NULL ? 0 : -1;
+          }
+
+          static bool lda_probe(u16 vid, u16 pid)
+          {
+              return vid == 0x046d && pid == 0xc216;
+          }
+
+          static int lda_init(egc_input_device_t *device, u16 vid, u16 pid)
+          {
+              device->desc = &s_device_description;
+              /* Let the device settle for half a second before reading */
+              egc_device_driver_set_timer(device, 1000 * 500, 0);
+              return 0;
+          }
+
+          static bool lda_timer(egc_input_device_t *device)
+          {
+              lda_request_data(device);
+              return false;
+          }
+
+          const egc_device_driver_t lda_usb_device_driver = {
+              .probe = lda_probe,
+              .init = lda_init,
+              .timer = lda_timer,
+          };
+          '''
+
+          def edit(name, old, new):
+              p = base / name
+              s = p.read_text()
+              assert s.count(old) == 1, f"{name}: expected one match for {old!r}"
+              p.write_text(s.replace(old, new))
+
+          (base / "usb_drivers/logitech_dual_action.c").write_text(DRIVER)
+          edit("CMakeLists.txt", "usb_drivers/dragonrise.c\n",
+               "usb_drivers/dragonrise.c\n    usb_drivers/logitech_dual_action.c\n")
+          edit("egc.c", "&dr_usb_device_driver,\n",
+               "&dr_usb_device_driver,\n    &lda_usb_device_driver,\n")
+          edit("driver_api.h", "extern const egc_device_driver_t dr_usb_device_driver;\n",
+               "extern const egc_device_driver_t dr_usb_device_driver;\nextern const egc_device_driver_t lda_usb_device_driver;\n")
+          print("Logitech Dual Action driver added")
+          PY
+          python3 /tmp/add_dual_action.py
+
+      - name: Build
+        run: |
+          cmake --preset Release
+          cmake --build --preset Release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FAKEMOTE_DualAction
+          if-no-files-found: error
+          path: build/Release/FAKEMOTE.app
